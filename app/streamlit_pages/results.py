@@ -12,6 +12,7 @@ from app.streamlit_runtime import build_parameters, new_work_directory
 
 
 def _numeric_total(frame: pd.DataFrame, column: str) -> float:
+    """Агрегация показателей для KPI"""
     if column not in frame:
         return 0.0
     values = pd.to_numeric(frame.loc[frame["Зона"] != "Всего", column], errors="coerce")
@@ -97,53 +98,132 @@ def _calculation_panel() -> None:
             st.code("\n".join(logs[-100:]) if logs else "Запуск…", language=None, height=260)
 
 
-def _zone_chart(frame: pd.DataFrame, column: str, title: str, color: str) -> alt.Chart:
-    data = frame[["Зона", column]].copy().reset_index(drop=True)
-    data[column] = pd.to_numeric(data[column], errors="coerce").fillna(0)
-    data["Зона"] = data["Зона"].astype(str)
-    return (
-        alt.Chart(data)
-        .mark_bar(color=color, cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
-        .encode(
-            x=alt.X("Зона:N", sort=None, axis=alt.Axis(title=None, labelAngle=-90, labelFontWeight="bold", labelLimit=180)),
-            y=alt.Y(f"{column}:Q", title=title),
-            tooltip=["Зона:N", alt.Tooltip(f"{column}:Q", title=title, format=",.1f")],
+def _zone_chart(frame: pd.DataFrame, column: str, title: str, color: str) -> alt.LayerChart:
+    """Построение графиков"""
+
+    data = frame[["Зона", column]].rename(columns={"Зона": "zone", column: "value"}).copy()
+    data["value"] = pd.to_numeric(data["value"], errors="coerce").fillna(0)
+    data = data.sort_values("zone", key=lambda x: pd.to_numeric(x, errors="coerce")).reset_index(drop=True)
+    data["zone"] = "Зона " + data["zone"].astype(str)
+    order = data["zone"].tolist()
+    number_format = ",.0f" if "скважин" in column.lower() else ",.1f"
+
+    bars = alt.Chart(data).mark_bar(color=color, cornerRadiusEnd=3, size=12).encode(
+        x=alt.X("value:Q", title=None, scale=alt.Scale(zero=True, nice=True),
+                axis=alt.Axis(grid=True, tickCount=4)),
+        y=alt.Y("zone:N", sort=order, title=None,
+                axis=alt.Axis(labelLimit=80, labelPadding=5, labelOverlap=False)),
+        tooltip=[alt.Tooltip("zone:N", title="Зона"),
+                 alt.Tooltip("value:Q", title=title, format=number_format)],
+    )
+    labels = alt.Chart(data).mark_text(
+        align="left", baseline="middle", dx=4, fontSize=10
+    ).encode(
+        x="value:Q",
+        y=alt.Y("zone:N", sort=order),
+        text=alt.Text("value:Q", format=number_format),
+    )
+    height = max(150, len(data) * 25)
+    return (bars + labels).properties(title=alt.TitleParams(text=title,
+                                                            anchor="middle",
+                                                            fontSize=14,
+                                                            fontWeight="normal",
+                                                            offset=12
+                                                            ),
+                                      height=height,
+                                      padding={"right": 48}
+                                      ).configure_view(stroke=None).configure(
+        locale=alt.Locale(number=alt.NumberLocale(
+            decimal=".",
+            thousands=" ",
+            grouping=[3],
+            currency=["", ""])
         )
-        .properties(height=360)
     )
 
 
-def _render_results(summary: pd.DataFrame) -> None:
+def _render_results(summary: pd.DataFrame, download_placeholder) -> None:
+    """Отображение KPI, графиков и таблицы"""
     zones = int((summary["Зона"] != "Всего").sum()) if "Зона" in summary else 0
     wells = _numeric_total(summary, "Количество\nскважин")
     reserves = _numeric_total(summary, "Запасы, тыс т")
     oil = _numeric_total(summary, "Накопленная добыча\nнефти, тыс.т")
-    with st.container(horizontal=True, horizontal_alignment="distribute"):
-        st.metric("Перспективных зон", f"{zones}", border=True, icon=":material/grid_view:")
-        st.metric("Проектных скважин", f"{wells:,.0f}".replace(",", " "), border=True, icon=":material/oil_barrel:")
-        st.metric("Запасы", f"{reserves:,.1f} тыс. т".replace(",", " "), border=True, icon=":material/database:")
-        st.metric("Прогноз добычи нефти", f"{oil:,.1f} тыс. т".replace(",", " "), border=True, icon=":material/trending_up:")
 
-    st.subheader("Краткая сводка")
-    st.dataframe(summary.fillna("").astype(str).reset_index(drop=True), width="stretch", hide_index=True)
+    st.markdown("""
+        <style>
+            [data-testid="stMetric"] {display: flex; flex-direction: column;}
+            [data-testid="stMetricValue"] {order: 0;}
+            
+            /* Размер шрифта подписей KPI */
+            [data-testid="stMetricLabel"] {order: 1; margin-top: 7px;}
+            [data-testid="stMetricLabel"] p {
+                font-size: 16px !important;
+                font-weight: 400 !important;
+            }
+        </style>
+        """, unsafe_allow_html=True)
+
+    col1, col2, col3, col4 = st.columns(4, gap="small")
+
+    col1.metric("Перспективных зон, шт.", f"{zones}", border=True, icon=":material/grid_view:", width="stretch")
+    col2.metric("Проектных скважин, шт.", f"{wells:,.0f}".replace(",", " "), border=True,
+                icon=":material/oil_barrel:", width="stretch")
+    col3.metric("Запасы, тыс. т", f"{reserves:,.1f}".replace(",", " "), border=True, icon=":material/database:",
+                width="stretch")
+    col4.metric("Прогноз добычи нефти, тыс. т", f"{oil:,.1f}".replace(",", " "), border=True,
+                icon=":material/trending_up:", width="stretch")
+
     zone_rows = summary[summary["Зона"] != "Всего"].copy() if "Зона" in summary else pd.DataFrame()
     if not zone_rows.empty:
         st.subheader("Сравнение зон")
-        left, right = st.columns(2)
+        left, right = st.columns(2, gap="medium")
         if "Запасы, тыс т" in zone_rows:
-            left.altair_chart(_zone_chart(zone_rows, "Запасы, тыс т", "Запасы, тыс. т", "#246BCE"), width="stretch")
+            left.altair_chart(_zone_chart(zone_rows, "Запасы, тыс т", "Запасы, тыс. т", "#246BCE"),
+                              width="stretch")
         if "Количество\nскважин" in zone_rows:
-            right.altair_chart(_zone_chart(zone_rows, "Количество\nскважин", "Скважины, шт.", "#E06C3B"), width="stretch")
+            right.altair_chart(_zone_chart(zone_rows, "Количество\nскважин", "Скважины, шт.", "#E06C3B"),
+                               width="stretch")
+
+    st.subheader("Детализация по зонам")
+    display = summary.copy().reset_index(drop=True)
+
+    for col in display.columns:
+        if col == "Зона":
+            continue
+
+        if "количество\nскважин" in col.lower():
+            number_format = ".0f"
+        elif "индекс успешности" in col.lower():
+            number_format = ".2f"
+        else:
+            number_format = ".1f"
+
+        display[col] = pd.to_numeric(display[col], errors="coerce").map(
+            lambda x: format(x, number_format) if pd.notna(x) else ""
+        )
+
+    styled = display.fillna("").style.apply(
+        lambda row: ["font-weight: bold; background-color: #E8F0FA;" if row["Зона"] == "Всего" else ""] * len(row),
+        axis=1)
+
+    st.dataframe(styled, width="stretch", hide_index=True, height=360)
+
     if st.session_state.get("result_zip"):
-        st.download_button(
+        download_placeholder.download_button(
             "Скачать результаты", data=st.session_state.result_zip,
             file_name=st.session_state.result_zip_name or "Результаты_АВНС.zip", mime="application/zip",
-            type="primary", icon=":material/download:", width="stretch",
+            type="primary", icon=":material/download:", width="content",
         )
 
 
 def show():
-    st.header("Результаты")
+    with st.container(horizontal=True,
+                      horizontal_alignment="distribute",
+                      vertical_alignment="center"):
+
+        st.header("Результаты", width="content")
+        download_placeholder = st.empty()
+
     _start_requested_calculation()
     if st.session_state.get("calculation_job") is not None:
         _calculation_panel()
@@ -160,8 +240,8 @@ def show():
                 "Скачать данные для диагностики",
                 data=st.session_state.calculation_debug_zip,
                 file_name=(
-                    st.session_state.calculation_debug_zip_name
-                    or "Диагностика_АВНС.zip"
+                        st.session_state.calculation_debug_zip_name
+                        or "Диагностика_АВНС.zip"
                 ),
                 mime="application/zip",
                 icon=":material/bug_report:",
@@ -177,12 +257,12 @@ def show():
     summary = st.session_state.get("result_summary")
     if summary is None:
         if (
-            not st.session_state.get("calculation_running")
-            and not st.session_state.get("calculation_error")
-            and not st.session_state.get("calculation_cancelled")
+                not st.session_state.get("calculation_running")
+                and not st.session_state.get("calculation_error")
+                and not st.session_state.get("calculation_cancelled")
         ):
             st.info("Результаты появятся здесь после завершения расчёта.")
         return
     if not isinstance(summary, pd.DataFrame):
         summary = pd.DataFrame(summary)
-    _render_results(summary)
+    _render_results(summary, download_placeholder)
